@@ -1,0 +1,343 @@
+{
+  "name": "Terraform Azure Infrastructure Documentation Generator",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "generate-terraform-docs",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": false
+        }
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000001",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 340],
+      "webhookId": "terraform-docs-gen"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// Validate & Parse Input\n// ============================================\nconst input = $input.first().json.body || $input.first().json;\n\nconst requiredFields = ['customer_name', 'project_name', 'terraform_state'];\nconst missing = requiredFields.filter(f => !input[f]);\nif (missing.length > 0) {\n  throw new Error(`Fehlende Pflichtfelder: ${missing.join(', ')}.`);\n}\n\nconst hasCode = !!input.terraform_code;\nconst hasBase64 = input.codebase_mode === 'base64' && !!input.codebase_base64;\nconst hasBlob = input.codebase_mode === 'blob' && !!input.codebase_blob_url;\n\nif (!hasCode && !hasBase64 && !hasBlob) {\n  throw new Error('Terraform code fehlt. Bitte terraform_code, codebase_base64 oder codebase_blob_url angeben.');\n}\n\nlet stateData;\ntry {\n  stateData = typeof input.terraform_state === 'string'\n    ? JSON.parse(input.terraform_state)\n    : input.terraform_state;\n} catch (e) {\n  throw new Error('terraform_state ist kein gültiges JSON.');\n}\n\nlet terraformCode = input.terraform_code || '';\n\nif (hasBase64 && !hasCode) {\n  const zipBuffer = Buffer.from(input.codebase_base64, 'base64');\n  const AdmZip = require('adm-zip');\n  try {\n    const zip = new AdmZip(zipBuffer);\n    const entries = zip.getEntries();\n    const tfFiles = [];\n    for (const entry of entries) {\n      if (entry.entryName.endsWith('.tf') && !entry.isDirectory) {\n        tfFiles.push(`// === ${entry.entryName} ===\\n${entry.getData().toString('utf8')}`);\n      }\n    }\n    terraformCode = tfFiles.join('\\n\\n');\n  } catch (e) {\n    terraformCode = '[Codebase als Base64-ZIP - Extraktion nicht möglich]';\n  }\n}\n\nif (hasBlob && !hasCode && !hasBase64) {\n  terraformCode = `[Codebase als Azure Blob: ${input.codebase_blob_url}]`;\n}\n\nreturn [{\n  json: {\n    customer_name: input.customer_name,\n    project_name: input.project_name,\n    terraform_code: terraformCode,\n    terraform_state: stateData,\n    include_terraform_section: input.include_terraform_section !== false,\n    codebase_mode: input.codebase_mode || 'direct',\n    codebase_blob_url: input.codebase_blob_url || '',\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000002",
+      "name": "Validate & Parse Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 340]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// Extract Azure Resources from Terraform State\n// ============================================\nconst input = $input.first().json;\nconst state = input.terraform_state;\nconst resources = [];\n\nfunction extractResources(stateData) {\n  if (stateData.version === 4 && stateData.resources) {\n    for (const resource of stateData.resources) {\n      if (resource.type && resource.type.startsWith('azurerm_')) {\n        for (const instance of (resource.instances || [])) {\n          const attrs = instance.attributes || {};\n          resources.push({\n            type: resource.type,\n            name: resource.name,\n            module: resource.module || 'root',\n            mode: resource.mode || 'managed',\n            provider: resource.provider || '',\n            display_name: attrs.name || resource.name,\n            resource_group: attrs.resource_group_name || attrs.resource_group || 'N/A',\n            location: attrs.location || 'N/A',\n            id: attrs.id || 'N/A',\n            tags: attrs.tags || {},\n            sku: attrs.sku_name || attrs.sku || 'N/A',\n            key_attributes: extractKeyAttributes(resource.type, attrs)\n          });\n        }\n      }\n    }\n  } else if (stateData.modules) {\n    for (const mod of stateData.modules) {\n      for (const [key, res] of Object.entries(mod.resources || {})) {\n        if (key.startsWith('azurerm_')) {\n          const attrs = res.primary?.attributes || {};\n          const [type, name] = key.split('.');\n          resources.push({\n            type: type, name: name,\n            module: mod.path?.join('.') || 'root',\n            mode: res.type || 'managed',\n            provider: res.provider || '',\n            display_name: attrs.name || name,\n            resource_group: attrs.resource_group_name || 'N/A',\n            location: attrs.location || 'N/A',\n            id: attrs.id || 'N/A',\n            tags: {},\n            sku: attrs.sku_name || 'N/A',\n            key_attributes: extractKeyAttributes(type, attrs)\n          });\n        }\n      }\n    }\n  }\n}\n\nfunction extractKeyAttributes(type, attrs) {\n  const keyAttrs = {};\n  const commonKeys = ['sku_name', 'kind', 'tier', 'size', 'capacity',\n    'os_type', 'version', 'admin_username', 'public_network_access_enabled',\n    'https_only', 'minimum_tls_version', 'account_tier', 'account_replication_type',\n    'account_kind', 'address_space', 'address_prefixes', 'private_cluster_enabled',\n    'dns_prefix', 'kubernetes_version', 'node_count', 'vm_size',\n    'subnet_id', 'public_ip_address_id', 'firewall_policy_id'];\n  for (const key of commonKeys) {\n    if (attrs[key] !== undefined && attrs[key] !== null && attrs[key] !== '') {\n      keyAttrs[key] = attrs[key];\n    }\n  }\n  return keyAttrs;\n}\n\nextractResources(state);\n\nconst groupedResources = {};\nfor (const res of resources) {\n  const friendlyType = res.type.replace('azurerm_', '').replace(/_/g, ' ').replace(/\\b\\w/g, l => l.toUpperCase());\n  if (!groupedResources[friendlyType]) groupedResources[friendlyType] = [];\n  groupedResources[friendlyType].push(res);\n}\n\nconst summary = {\n  total_resources: resources.length,\n  resource_types: Object.keys(groupedResources).length,\n  resource_groups: [...new Set(resources.map(r => r.resource_group).filter(r => r !== 'N/A'))],\n  locations: [...new Set(resources.map(r => r.location).filter(r => r !== 'N/A'))]\n};\n\nreturn [{\n  json: {\n    ...input,\n    azure_resources: resources,\n    grouped_resources: groupedResources,\n    resource_summary: summary\n  }\n}];"
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000003",
+      "name": "Extract Azure Resources",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 340]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Du bist ein erfahrener Azure Cloud Engineer und technischer Dokumentationsexperte. Erstelle professionelle, kundenfertige Dokumentation auf Deutsch. Verwende eine klare Struktur mit Überschriften, Tabellen und Beschreibungen. Die Dokumentation soll für IT-Entscheider und technische Teams gleichermaßen verständlich sein.\n\n---\n\nErstelle eine detaillierte Dokumentation der folgenden Azure-Infrastruktur für den Kunden '{{ $json.customer_name }}' (Projekt: '{{ $json.project_name }}').\n\nZusammenfassung:\n- Anzahl Ressourcen: {{ $json.resource_summary.total_resources }}\n- Ressourcentypen: {{ $json.resource_summary.resource_types }}\n- Resource Groups: {{ $json.resource_summary.resource_groups.join(', ') }}\n- Standorte: {{ $json.resource_summary.locations.join(', ') }}\n\nRessourcen (gruppiert nach Typ):\n{{ JSON.stringify($json.grouped_resources, null, 2) }}\n\nBitte erstelle die Dokumentation im folgenden Format:\n1. Einleitung mit Projektübersicht\n2. Architekturübersicht (beschreibe die Gesamtarchitektur basierend auf den Ressourcen)\n3. Detaillierte Ressourcenbeschreibung pro Ressourcentyp mit:\n   - Zweck und Funktion der Ressource\n   - Konfigurationsdetails (SKU, Standort, etc.)\n   - Sicherheitsrelevante Einstellungen\n4. Netzwerktopologie (falls Netzwerkressourcen vorhanden)\n5. Sicherheit & Compliance Übersicht\n\nGib die Dokumentation als HTML-Fragment zurück (ohne <html>, <head>, <body> Tags). Verwende <h2>, <h3>, <table>, <p>, <ul> Tags. Tabellen sollen die CSS-Klasse 'resource-table' haben.",
+        "hasOutputParser": false
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000004",
+      "name": "AI Chain - Azure Docs",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [960, 340]
+    },
+    {
+      "parameters": {
+        "model": "gpt-4o",
+        "options": {
+          "temperature": 0.3,
+          "maxTokens": 4000
+        }
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000024",
+      "name": "Azure OpenAI Model 1",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAzureOpenAi",
+      "typeVersion": 1.2,
+      "position": [980, 560],
+      "credentials": {
+        "azureOpenAiApi": {
+          "id": "",
+          "name": "Azure OpenAI"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// Process AI Response - Section 1 (Azure Docs)\n// ============================================\nconst input = $('Extract Azure Resources').first().json;\nconst aiResponse = $input.first().json;\n\n// Basic LLM Chain outputs { text: \"...\" }\nconst section1_html = aiResponse.text\n  || aiResponse.response?.text\n  || aiResponse.output\n  || aiResponse.content\n  || aiResponse.message?.content\n  || '<p>Fehler bei der Dokumentationserstellung.</p>';\n\nreturn [{\n  json: {\n    ...input,\n    section1_html: section1_html\n  }\n}];"
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000005",
+      "name": "Process AI Response 1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1200, 340]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "condition-tf-section",
+              "leftValue": "={{ $json.include_terraform_section }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000006",
+      "name": "Include Terraform Section?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1440, 340]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Du bist ein erfahrener Terraform und Infrastructure-as-Code Experte. Erstelle professionelle, kundenfertige Dokumentation auf Deutsch über Terraform Deployments. Die Dokumentation soll für DevOps-Teams und Cloud Engineers verständlich sein.\n\n---\n\nErstelle eine detaillierte Terraform-Deployment-Dokumentation für den Kunden '{{ $json.customer_name }}' (Projekt: '{{ $json.project_name }}').\n\nTerraform Code:\n```hcl\n{{ $json.terraform_code }}\n```\n\nBereits bereitgestellte Ressourcen (aus State):\n- Anzahl: {{ $json.resource_summary.total_resources }}\n- Typen: {{ $json.resource_summary.resource_types }}\n\nBitte erstelle die Dokumentation im folgenden Format:\n1. Deployment-Übersicht\n   - Verwendete Terraform-Version und Provider\n   - Backend-Konfiguration\n2. Modulstruktur\n   - Beschreibung der verwendeten Module\n   - Abhängigkeiten zwischen Modulen\n3. Variablen & Konfiguration\n   - Tabelle aller Variablen mit Beschreibung, Typ und Default-Wert\n4. Ressourcen-Abhängigkeiten\n   - Beschreibung der Deployment-Reihenfolge\n   - Kritische Abhängigkeiten\n5. Deployment-Anleitung\n   - Voraussetzungen\n   - Schritt-für-Schritt Deployment\n   - Rollback-Verfahren\n6. Outputs\n   - Beschreibung aller Terraform Outputs\n\nGib die Dokumentation als HTML-Fragment zurück (ohne <html>, <head>, <body> Tags). Verwende <h2>, <h3>, <table>, <p>, <ul>, <code> Tags. Tabellen sollen die CSS-Klasse 'resource-table' haben. Code-Blöcke sollen die CSS-Klasse 'code-block' haben.",
+        "hasOutputParser": false
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000007",
+      "name": "AI Chain - Terraform Docs",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [1680, 200],
+      "notes": "Generiert Abschnitt 2: Terraform Deployment Dokumentation. Nur aktiv wenn include_terraform_section = true."
+    },
+    {
+      "parameters": {
+        "model": "gpt-4o",
+        "options": {
+          "temperature": 0.3,
+          "maxTokens": 4000
+        }
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000027",
+      "name": "Azure OpenAI Model 2",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAzureOpenAi",
+      "typeVersion": 1.2,
+      "position": [1700, 420],
+      "credentials": {
+        "azureOpenAiApi": {
+          "id": "",
+          "name": "Azure OpenAI"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// Process AI Response - Section 2 (Terraform)\n// ============================================\nconst input = $('Include Terraform Section?').first().json;\nconst aiResponse = $input.first().json;\n\n// Basic LLM Chain outputs { text: \"...\" }\nconst section2_html = aiResponse.text\n  || aiResponse.response?.text\n  || aiResponse.output\n  || aiResponse.content\n  || aiResponse.message?.content\n  || '<p>Fehler bei der Terraform-Dokumentationserstellung.</p>';\n\nreturn [{\n  json: {\n    ...input,\n    section2_html: section2_html\n  }\n}];"
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000008",
+      "name": "Process AI Response 2",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1920, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// Generate Complete HTML Document\n// (Both Sections - Azure + Terraform)\n// ============================================\nconst input = $input.first().json;\nconst section1 = input.section1_html;\nconst section2 = input.section2_html || '';\nconst customerName = input.customer_name;\nconst projectName = input.project_name;\nconst timestamp = new Date().toLocaleDateString('de-DE', { year: 'numeric', month: 'long', day: 'numeric' });\n\nconst html = `<!DOCTYPE html>\n<html lang=\"de\">\n<head>\n  <meta charset=\"UTF-8\">\n  <title>${projectName} - Azure Infrastructure Documentation</title>\n  <style>\n    @page { size: A4; margin: 2cm; }\n    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; line-height: 1.6; color: #333; max-width: 210mm; margin: 0 auto; padding: 20px; }\n    .cover-page { text-align: center; padding: 100px 0; page-break-after: always; }\n    .cover-page h1 { font-size: 32px; color: #0078D4; margin-bottom: 10px; }\n    .cover-page .subtitle { font-size: 20px; color: #555; margin-bottom: 40px; }\n    .cover-page .customer { font-size: 24px; color: #333; margin-top: 60px; padding-top: 20px; border-top: 3px solid #0078D4; }\n    .cover-page .meta { font-size: 14px; color: #777; margin-top: 40px; }\n    .cover-page .logo-placeholder { font-size: 48px; color: #0078D4; margin-bottom: 30px; }\n    h1 { color: #0078D4; border-bottom: 2px solid #0078D4; padding-bottom: 10px; page-break-after: avoid; }\n    h2 { color: #0078D4; margin-top: 30px; border-bottom: 1px solid #ddd; padding-bottom: 5px; page-break-after: avoid; }\n    h3 { color: #444; margin-top: 20px; page-break-after: avoid; }\n    .section-divider { page-break-before: always; margin-top: 40px; padding-top: 20px; border-top: 3px solid #0078D4; }\n    .resource-table { width: 100%; border-collapse: collapse; margin: 15px 0; font-size: 13px; }\n    .resource-table th { background-color: #0078D4; color: white; padding: 10px 12px; text-align: left; font-weight: 600; }\n    .resource-table td { padding: 8px 12px; border-bottom: 1px solid #e0e0e0; }\n    .resource-table tr:nth-child(even) { background-color: #f8f9fa; }\n    .resource-table tr:hover { background-color: #e8f4fd; }\n    .code-block { background-color: #1e1e1e; color: #d4d4d4; padding: 15px; border-radius: 5px; font-family: 'Cascadia Code', 'Fira Code', 'Consolas', monospace; font-size: 12px; overflow-x: auto; white-space: pre-wrap; margin: 10px 0; }\n    code { background-color: #f0f0f0; padding: 2px 6px; border-radius: 3px; font-family: 'Cascadia Code', 'Consolas', monospace; font-size: 13px; }\n    .info-box { background-color: #e8f4fd; border-left: 4px solid #0078D4; padding: 12px 16px; margin: 15px 0; border-radius: 0 4px 4px 0; }\n    .warning-box { background-color: #fff8e1; border-left: 4px solid #ff9800; padding: 12px 16px; margin: 15px 0; border-radius: 0 4px 4px 0; }\n    .toc { background-color: #f8f9fa; padding: 20px 30px; border-radius: 5px; margin: 20px 0; page-break-after: always; }\n    .toc h2 { border-bottom: none; margin-top: 0; }\n    .toc ul { list-style-type: none; padding-left: 0; }\n    .toc ul li { padding: 5px 0; border-bottom: 1px dotted #ddd; }\n    .toc ul li a { color: #0078D4; text-decoration: none; }\n    .footer { text-align: center; font-size: 11px; color: #999; margin-top: 60px; padding-top: 20px; border-top: 1px solid #ddd; }\n    ul, ol { margin: 10px 0; padding-left: 25px; }\n    li { margin-bottom: 5px; }\n    p { margin: 8px 0; }\n  </style>\n</head>\n<body>\n  <div class=\"cover-page\">\n    <div class=\"logo-placeholder\">☁️</div>\n    <h1>Azure Infrastructure</h1>\n    <div class=\"subtitle\">Dokumentation</div>\n    <div class=\"subtitle\" style=\"font-size:16px;\">${projectName}</div>\n    <div class=\"customer\">Erstellt für<br/><strong>${customerName}</strong></div>\n    <div class=\"meta\">Erstellt am: ${timestamp}<br/>Dokumentversion: 1.0<br/>Klassifizierung: Vertraulich</div>\n  </div>\n  <div class=\"toc\">\n    <h2>Inhaltsverzeichnis</h2>\n    <ul>\n      <li><strong>Abschnitt 1: Azure Ressourcen</strong></li>\n      <li>&nbsp;&nbsp;&nbsp;&nbsp;Einleitung & Projektübersicht</li>\n      <li>&nbsp;&nbsp;&nbsp;&nbsp;Architekturübersicht</li>\n      <li>&nbsp;&nbsp;&nbsp;&nbsp;Detaillierte Ressourcenbeschreibung</li>\n      <li>&nbsp;&nbsp;&nbsp;&nbsp;Netzwerktopologie</li>\n      <li>&nbsp;&nbsp;&nbsp;&nbsp;Sicherheit & Compliance</li>\n      ${section2 ? '<li><strong>Abschnitt 2: Terraform Deployment</strong></li><li>&nbsp;&nbsp;&nbsp;&nbsp;Deployment-Übersicht</li><li>&nbsp;&nbsp;&nbsp;&nbsp;Modulstruktur & Variablen</li><li>&nbsp;&nbsp;&nbsp;&nbsp;Deployment-Anleitung</li>' : ''}\n    </ul>\n  </div>\n  <h1>Abschnitt 1: Azure Ressourcen</h1>\n  ${section1}\n  ${section2 ? '<div class=\"section-divider\"><h1>Abschnitt 2: Terraform Deployment</h1>' + section2 + '</div>' : ''}\n  <div class=\"footer\">\n    <p>Dieses Dokument wurde automatisch generiert. | ${customerName} | ${projectName} | ${timestamp}</p>\n    <p>Vertraulich - Nur für den internen Gebrauch bestimmt.</p>\n  </div>\n</body>\n</html>`;\n\nreturn [{\n  json: {\n    customer_name: customerName,\n    project_name: projectName,\n    html_content: html,\n    include_terraform_section: !!section2\n  }\n}];"
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000009",
+      "name": "Generate HTML - Both Sections",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// Generate Complete HTML Document\n// (Section 1 Only - Azure Resources)\n// ============================================\nconst input = $input.first().json;\nconst section1 = input.section1_html;\nconst customerName = input.customer_name;\nconst projectName = input.project_name;\nconst timestamp = new Date().toLocaleDateString('de-DE', { year: 'numeric', month: 'long', day: 'numeric' });\n\nconst html = `<!DOCTYPE html>\n<html lang=\"de\">\n<head>\n  <meta charset=\"UTF-8\">\n  <title>${projectName} - Azure Infrastructure Documentation</title>\n  <style>\n    @page { size: A4; margin: 2cm; }\n    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; line-height: 1.6; color: #333; max-width: 210mm; margin: 0 auto; padding: 20px; }\n    .cover-page { text-align: center; padding: 100px 0; page-break-after: always; }\n    .cover-page h1 { font-size: 32px; color: #0078D4; margin-bottom: 10px; }\n    .cover-page .subtitle { font-size: 20px; color: #555; margin-bottom: 40px; }\n    .cover-page .customer { font-size: 24px; color: #333; margin-top: 60px; padding-top: 20px; border-top: 3px solid #0078D4; }\n    .cover-page .meta { font-size: 14px; color: #777; margin-top: 40px; }\n    .cover-page .logo-placeholder { font-size: 48px; color: #0078D4; margin-bottom: 30px; }\n    h1 { color: #0078D4; border-bottom: 2px solid #0078D4; padding-bottom: 10px; }\n    h2 { color: #0078D4; margin-top: 30px; border-bottom: 1px solid #ddd; padding-bottom: 5px; }\n    h3 { color: #444; margin-top: 20px; }\n    .resource-table { width: 100%; border-collapse: collapse; margin: 15px 0; font-size: 13px; }\n    .resource-table th { background-color: #0078D4; color: white; padding: 10px 12px; text-align: left; font-weight: 600; }\n    .resource-table td { padding: 8px 12px; border-bottom: 1px solid #e0e0e0; }\n    .resource-table tr:nth-child(even) { background-color: #f8f9fa; }\n    .resource-table tr:hover { background-color: #e8f4fd; }\n    code { background-color: #f0f0f0; padding: 2px 6px; border-radius: 3px; font-family: 'Cascadia Code', 'Consolas', monospace; font-size: 13px; }\n    .info-box { background-color: #e8f4fd; border-left: 4px solid #0078D4; padding: 12px 16px; margin: 15px 0; border-radius: 0 4px 4px 0; }\n    .toc { background-color: #f8f9fa; padding: 20px 30px; border-radius: 5px; margin: 20px 0; page-break-after: always; }\n    .toc h2 { border-bottom: none; margin-top: 0; }\n    .toc ul { list-style-type: none; padding-left: 0; }\n    .toc ul li { padding: 5px 0; border-bottom: 1px dotted #ddd; }\n    .footer { text-align: center; font-size: 11px; color: #999; margin-top: 60px; padding-top: 20px; border-top: 1px solid #ddd; }\n    ul, ol { margin: 10px 0; padding-left: 25px; }\n    li { margin-bottom: 5px; }\n  </style>\n</head>\n<body>\n  <div class=\"cover-page\">\n    <div class=\"logo-placeholder\">☁️</div>\n    <h1>Azure Infrastructure</h1>\n    <div class=\"subtitle\">Dokumentation</div>\n    <div class=\"subtitle\" style=\"font-size:16px;\">${projectName}</div>\n    <div class=\"customer\">Erstellt für<br/><strong>${customerName}</strong></div>\n    <div class=\"meta\">Erstellt am: ${timestamp}<br/>Dokumentversion: 1.0<br/>Klassifizierung: Vertraulich</div>\n  </div>\n  <div class=\"toc\">\n    <h2>Inhaltsverzeichnis</h2>\n    <ul>\n      <li><strong>Abschnitt 1: Azure Ressourcen</strong></li>\n      <li>&nbsp;&nbsp;&nbsp;&nbsp;Einleitung & Projektübersicht</li>\n      <li>&nbsp;&nbsp;&nbsp;&nbsp;Architekturübersicht</li>\n      <li>&nbsp;&nbsp;&nbsp;&nbsp;Detaillierte Ressourcenbeschreibung</li>\n      <li>&nbsp;&nbsp;&nbsp;&nbsp;Netzwerktopologie</li>\n      <li>&nbsp;&nbsp;&nbsp;&nbsp;Sicherheit & Compliance</li>\n    </ul>\n  </div>\n  <h1>Abschnitt 1: Azure Ressourcen</h1>\n  ${section1}\n  <div class=\"footer\">\n    <p>Dieses Dokument wurde automatisch generiert. | ${customerName} | ${projectName} | ${timestamp}</p>\n    <p>Vertraulich - Nur für den internen Gebrauch bestimmt.</p>\n  </div>\n</body>\n</html>`;\n\nreturn [{\n  json: {\n    customer_name: customerName,\n    project_name: projectName,\n    html_content: html,\n    include_terraform_section: false\n  }\n}];"
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000010",
+      "name": "Generate HTML - Section 1 Only",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, 500]
+    },
+    {
+      "parameters": {
+        "mode": "chooseBranch",
+        "output": "empty"
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000011",
+      "name": "Merge Branches",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [2400, 340]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.html2pdf.app/v1/generate",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"html\": {{ JSON.stringify($json.html_content) }},\n  \"apiKey\": \"{{ $env.HTML2PDF_API_KEY || 'YOUR_API_KEY_HERE' }}\",\n  \"format\": \"A4\",\n  \"margin\": { \"top\": 20, \"right\": 20, \"bottom\": 20, \"left\": 20 }\n}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "outputPropertyName": "pdf_data"
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000012",
+      "name": "Convert HTML to PDF",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2640, 340],
+      "notes": "PDF Konvertierung: html2pdf.app API.\nAlternativen: Gotenberg (self-hosted), wkhtmltopdf, Puppeteer.\nHTML2PDF_API_KEY als Environment Variable setzen."
+    },
+    {
+      "parameters": {
+        "respondWith": "binary",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/pdf"
+              },
+              {
+                "name": "Content-Disposition",
+                "value": "=attachment; filename=\"{{ $('Validate & Parse Input').first().json.project_name.replace(/[^a-zA-Z0-9]/g, '_') }}_Azure_Documentation.pdf\""
+              }
+            ]
+          }
+        }
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000013",
+      "name": "Return PDF Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2880, 340]
+    },
+    {
+      "parameters": {
+        "content": "## 🏗️ Terraform Azure Documentation Generator\n\n### Workflow Übersicht\nDieser Workflow generiert aus einer Terraform Codebase und dem\nzugehörigen State eine kundenfertige PDF-Dokumentation.\n\n### Input (POST an Webhook):\n```json\n{\n  \"customer_name\": \"Firma XYZ GmbH\",\n  \"project_name\": \"Azure Landing Zone\",\n  \"terraform_code\": \"<HCL Code>\",\n  \"terraform_state\": \"<terraform.tfstate>\",\n  \"include_terraform_section\": true\n}\n```\n\n### Abschnitte:\n- **Abschnitt 1**: Azure Ressourcen (immer)\n- **Abschnitt 2**: Terraform Deployment (optional)\n\n### Setup:\n1. **Azure OpenAI** Credentials konfigurieren\n2. PDF Service API Key setzen\n3. Webhook URL anbinden",
+        "width": 420,
+        "height": 430
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000014",
+      "name": "Sticky Note - Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [0, 100]
+    },
+    {
+      "parameters": {
+        "content": "### ☁️ Azure OpenAI Konfiguration\n\n1. **Azure OpenAI** Credential anlegen:\n   - Resource Name (z.B. `my-openai`)\n   - API Key\n   - API Version (z.B. `2024-10-21`)\n2. **Deployment Name** in Model-Nodes setzen\n   (Standard: `gpt-4o`)\n3. Architektur: **Basic LLM Chain** +\n   **Azure OpenAI Chat Model** (Sub-Node)",
+        "width": 340,
+        "height": 220,
+        "color": 4
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000015",
+      "name": "Sticky Note - AI Config",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [880, 580]
+    },
+    {
+      "parameters": {
+        "content": "### 📄 PDF Konvertierung\n\nStandard: html2pdf.app API\n\n**Alternativen:**\n- **Gotenberg** (Docker)\n- **Puppeteer Service**\n- HTML direkt als Response",
+        "width": 300,
+        "height": 160,
+        "color": 6
+      },
+      "id": "a1b2c3d4-1111-4000-a000-000000000016",
+      "name": "Sticky Note - PDF Config",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [2560, 520]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [[{ "node": "Validate & Parse Input", "type": "main", "index": 0 }]]
+    },
+    "Validate & Parse Input": {
+      "main": [[{ "node": "Extract Azure Resources", "type": "main", "index": 0 }]]
+    },
+    "Extract Azure Resources": {
+      "main": [[{ "node": "AI Chain - Azure Docs", "type": "main", "index": 0 }]]
+    },
+    "Azure OpenAI Model 1": {
+      "ai_languageModel": [[{ "node": "AI Chain - Azure Docs", "type": "ai_languageModel", "index": 0 }]]
+    },
+    "AI Chain - Azure Docs": {
+      "main": [[{ "node": "Process AI Response 1", "type": "main", "index": 0 }]]
+    },
+    "Process AI Response 1": {
+      "main": [[{ "node": "Include Terraform Section?", "type": "main", "index": 0 }]]
+    },
+    "Include Terraform Section?": {
+      "main": [
+        [{ "node": "AI Chain - Terraform Docs", "type": "main", "index": 0 }],
+        [{ "node": "Generate HTML - Section 1 Only", "type": "main", "index": 0 }]
+      ]
+    },
+    "Azure OpenAI Model 2": {
+      "ai_languageModel": [[{ "node": "AI Chain - Terraform Docs", "type": "ai_languageModel", "index": 0 }]]
+    },
+    "AI Chain - Terraform Docs": {
+      "main": [[{ "node": "Process AI Response 2", "type": "main", "index": 0 }]]
+    },
+    "Process AI Response 2": {
+      "main": [[{ "node": "Generate HTML - Both Sections", "type": "main", "index": 0 }]]
+    },
+    "Generate HTML - Both Sections": {
+      "main": [[{ "node": "Merge Branches", "type": "main", "index": 0 }]]
+    },
+    "Generate HTML - Section 1 Only": {
+      "main": [[{ "node": "Merge Branches", "type": "main", "index": 1 }]]
+    },
+    "Merge Branches": {
+      "main": [[{ "node": "Convert HTML to PDF", "type": "main", "index": 0 }]]
+    },
+    "Convert HTML to PDF": {
+      "main": [[{ "node": "Return PDF Response", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    { "name": "terraform" },
+    { "name": "azure" },
+    { "name": "documentation" },
+    { "name": "pdf" },
+    { "name": "azure-openai" }
+  ]
+}

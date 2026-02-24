@@ -1,0 +1,4 @@
+terraform-pdf-docs
+terraform-pdf-docs-*
+*.exe
+.DS_Store
